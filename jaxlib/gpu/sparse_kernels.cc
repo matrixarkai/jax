@@ -819,12 +819,10 @@ ffi::Error Gtsv2PaddedF64(int64_t batch, int rows, int cols, gpuStream_t stream,
 
   // Append a decoupled identity block. The final original upper-diagonal
   // entry was ignored by cuSPARSE and must become an explicit zero here.
-  JAX_FFI_RETURN_IF_GPU_ERROR(
-      cudaMemsetAsync(padded_dl + rows, 0, tail_bytes, stream));
-  JAX_FFI_RETURN_IF_GPU_ERROR(cudaMemsetAsync(
-      padded_du + rows - 1, 0, tail_bytes + sizeof(double), stream));
-  JAX_FFI_RETURN_IF_GPU_ERROR(
-      cudaMemsetAsync(padded_d + rows, 0, tail_bytes, stream));
+  // The input copies below restore the last lower and main diagonal entries.
+  JAX_FFI_RETURN_IF_GPU_ERROR(cudaMemset2DAsync(
+      padded_dl + rows - 1, kPaddedBytes, 0, tail_bytes + sizeof(double), 3,
+      stream));
   // Set the high word of each zeroed double to the high word of 1.0.
   static_assert(std::endian::native == std::endian::little);
   constexpr uint32_t kOneHighWord = std::bit_cast<uint64_t>(1.0) >> 32;
