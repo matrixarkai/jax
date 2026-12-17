@@ -693,6 +693,28 @@ class PythonCallbackTest(jtu.JaxTestCase):
     x = np.arange(8, dtype=dtype)
     np.testing.assert_array_equal(jax.jit(f)(x), np.arange(8, dtype=dtype))
 
+  @parameterized.parameters("int2", "int4", "uint2", "uint4")
+  def test_gpu_callback_odd_subbyte_transfers(self, dtype):
+    if not jtu.test_device_matches(["gpu"]):
+      self.skipTest("Exercises the GPU callback transfer implementation")
+
+    def callback(x):
+      # One output requires transposition and packing. The other can reuse
+      # the input NumPy buffer but still needs to keep it alive through DMA.
+      return x.T, x
+
+    x = np.asarray(np.arange(15) % 2, dtype=dtype).reshape(3, 5)
+    specs = (jax.ShapeDtypeStruct((5, 3), dtype),
+             jax.ShapeDtypeStruct((3, 5), dtype))
+
+    @jax.jit
+    def invoke(x):
+      return jax.pure_callback(callback, specs, x)
+
+    transposed, identity = invoke(x)
+    np.testing.assert_array_equal(transposed, x.T)
+    np.testing.assert_array_equal(identity, x)
+
   def test_pure_callback_sequential_vmap_method_eval_jaxpr(self):
     def f(x):
       return jax.pure_callback(
