@@ -87,6 +87,44 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     kGpuTransposePlanCacheInstantiate, GpuTransposePlanCacheInstantiate,
     xla::ffi::Ffi::BindInstantiate().Attr<uint64_t>("index"));
 
+namespace {
+
+struct CallbackCopy {
+  void* destination;
+  const void* source;
+  size_t bytes;
+};
+
+// Callers retain all source and destination owners until this returns. If a
+// launch fails, drain the copies already submitted before releasing storage.
+absl::Status RunCallbackCopies(gpuStream_t stream,
+                               absl::Span<const CallbackCopy> copies,
+                               decltype(gpuMemcpyDeviceToHost) direction) {
+  absl::Status status;
+  for (const auto& copy : copies) {
+    if (copy.bytes == 0) {
+      continue;
+    }
+    status = JAX_AS_STATUS(gpuMemcpyAsync(
+        copy.destination, copy.source, copy.bytes, direction, stream));
+    if (!status.ok()) {
+      break;
+    }
+  }
+  // Even a token-only callback must observe earlier work on this stream.
+  status.Update(JAX_AS_STATUS(gpuStreamSynchronize(stream)));
+  return status;
+}
+
+bool IsPackedCallbackType(size_t bits) { return bits == 2 || bits == 4; }
+
+size_t PackedCallbackBytes(size_t elements, size_t bits) {
+  const size_t per_byte = 8 / bits;
+  return elements / per_byte + (elements % per_byte != 0);
+}
+
+}  // namespace
+
 xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
                                         xla::FfiLoadedHostCallbacks* callbacks,
                                         GpuTransposePlanCache* transpose_cache,
@@ -94,7 +132,8 @@ xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
                                         xla::ffi::RemainingArgs args,
                                         xla::ffi::RemainingRets rets) {
   size_t arity = args.size();
-  std::vector<void*> host_input_buffers(arity);
+  std::vector<std::unique_ptr<char[]>> host_input_buffers(arity);
+  absl::InlinedVector<CallbackCopy, 8> input_copies;
   // Copy input GPU buffers to host
   for (size_t i = 0; i < arity; ++i) {
     auto arg = args.get<xla::ffi::AnyBuffer>(i);
@@ -106,7 +145,6 @@ xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
                                              PrimitiveType_Name(ptype)));
     }
     if (ptype == xla::TOKEN) {
-      host_input_buffers[i] = nullptr;
       continue;
     }
     size_t size_bytes = arg->size_bytes();
@@ -114,19 +152,17 @@ xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
     // minimum 1-byte element sizes, even if the data itself is packed. We
     // assume that 2-bit and 4-bit types are packed.
     size_t bits_per_element = xla::primitive_util::BitWidth(ptype);
-    if (bits_per_element == 2 || bits_per_element == 4) {
-      size_bytes = arg->element_count() * bits_per_element / 8;
+    if (IsPackedCallbackType(bits_per_element)) {
+      size_bytes = PackedCallbackBytes(arg->element_count(), bits_per_element);
     }
-    host_input_buffers[i] = new char[size_bytes];
-    // TODO(b/238441608): Use pinned memory here to speed up the transfer.
-    auto status = JAX_AS_STATUS(
-        gpuMemcpyAsync(host_input_buffers[i], arg.value().untyped_data(),
-                       size_bytes, gpuMemcpyDeviceToHost, stream));
-    CHECK(status.ok()) << status.message();
+    host_input_buffers[i].reset(new char[size_bytes]);
+    input_copies.push_back(
+        {host_input_buffers[i].get(), arg->untyped_data(), size_bytes});
   }
-  {
-    auto status = JAX_AS_STATUS(gpuStreamSynchronize(stream));
-    CHECK(status.ok()) << status.message();
+  if (auto status =
+          RunCallbackCopies(stream, input_copies, gpuMemcpyDeviceToHost);
+      !status.ok()) {
+    return xla::ffi::Error::Internal(status.ToString());
   }
   nb::gil_scoped_acquire gil;
   auto callback = nb::borrow<nb::callable>(
@@ -150,26 +186,24 @@ xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
     // of packing/unpacking to/from numpy arrays.
     // We pass in data using default numpy layout i.e., std::nullopt.
     size_t bits_per_element = xla::primitive_util::BitWidth(ptype);
-    if (bits_per_element == 2 || bits_per_element == 4) {
+    if (IsPackedCallbackType(bits_per_element)) {
       // NOTE(dsuo): FFI arguments and return buffers are sized assuming
       // minimum 1-byte element sizes, even if the data itself is packed. We
       // assume that 2-bit and 4-bit types are packed.
       size_t size_bytes =
-          xla::CeilOfRatio<size_t>(arg->element_count() * bits_per_element, 8);
-      auto* buffer = new char[arg->element_count()];
+          PackedCallbackBytes(arg->element_count(), bits_per_element);
+      std::unique_ptr<char[]> buffer(new char[arg->element_count()]);
       xla::UnpackIntN(
           bits_per_element,
-          absl::MakeConstSpan(static_cast<const char*>(host_input_buffers[i]),
-                              size_bytes),
-          absl::MakeSpan(buffer, arg->element_count()));
-      delete[] static_cast<char*>(host_input_buffers[i]);
-      host_input_buffers[i] = buffer;
+          absl::MakeConstSpan(host_input_buffers[i].get(), size_bytes),
+          absl::MakeSpan(buffer.get(), arg->element_count()));
+      host_input_buffers[i] = std::move(buffer);
     }
-    nb::capsule base(host_input_buffers[i], [](void* ptr) noexcept {
+    nb::capsule base(host_input_buffers[i].get(), [](void* ptr) noexcept {
       delete[] static_cast<char*>(ptr);
     });
-    auto array = xla::nb_numpy_ndarray(dtype, dims, std::nullopt,
-                                       host_input_buffers[i], base);
+    auto* data = host_input_buffers[i].release();
+    auto array = xla::nb_numpy_ndarray(dtype, dims, std::nullopt, data, base);
     array.attr("flags").attr("writeable") = nb::bool_(false);
     host_input_arrays.put(std::move(array));
   }
@@ -189,7 +223,12 @@ xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
     }
   }
 
-  std::vector<void*> temp_buffers;
+  if (static_cast<size_t>(PyTuple_GET_SIZE(result_tuple.ptr())) != rets.size()) {
+    return xla::ffi::Error::InvalidArgument("GPU callback result arity mismatch");
+  }
+  std::vector<std::unique_ptr<char[]>> temp_buffers;
+  std::vector<nb::object> output_owners;
+  absl::InlinedVector<CallbackCopy, 8> output_copies;
   for (size_t i = 0; i < rets.size(); ++i) {
     auto ret = rets.get<xla::ffi::AnyBuffer>(i).value();
     auto ptype = static_cast<xla::PrimitiveType>(ret->element_type());
@@ -203,11 +242,22 @@ xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
     nb::object output =
         nb::borrow<nb::object>(PyTuple_GetItem(result_tuple.ptr(), i));
     auto array = xla::nb_numpy_ndarray::ensure(std::move(output));
+    if (!array.is_valid()) {
+      return xla::ffi::Error::InvalidArgument(
+          "GPU callback result could not be converted to a NumPy array");
+    }
     absl::Span<int64_t const> strides(
         reinterpret_cast<const int64_t*>(array.strides()), array.ndim());
     // We expect the output to be in default numpy layout.
     auto dims = absl::Span<const int64_t>(ret->dimensions().begin(),
                                           ret->dimensions().size());
+    const auto actual_dims = absl::Span<const int64_t>(
+        reinterpret_cast<const int64_t*>(array.shape()), array.ndim());
+    if (actual_dims != dims ||
+        array.itemsize() != xla::primitive_util::ByteWidth(ptype)) {
+      return xla::ffi::Error::InvalidArgument(
+          "GPU callback result shape or element size mismatch");
+    }
     auto maybe_expected_shape = xla::ShapeUtil::MakeValidatedShape(ptype, dims);
     if (!maybe_expected_shape.ok()) {
       return xla::ffi::Error::Internal(
@@ -238,43 +288,42 @@ xla::ffi::Error XlaFfiPythonGpuCallback(gpuStream_t stream,
         return xla::ffi::Error::Internal(maybe_plan.status().ToString());
       }
       auto plan = maybe_plan.value();
-      void* temp = new char[size_bytes];
-      temp_buffers.push_back(temp);
-      plan->Execute(data, temp);
-      data = temp;
+      std::unique_ptr<char[]> temp(new char[size_bytes]);
+      plan->Execute(data, temp.get());
+      data = temp.get();
+      temp_buffers.push_back(std::move(temp));
     }
 
     // TODO(b/402422886): Remove this once we form Jax arrays directly instead
     // of packing/unpacking to/from numpy arrays.
-    std::unique_ptr<char[]> buffer;
     size_t bits_per_element = xla::primitive_util::BitWidth(ptype);
-    if (bits_per_element == 2 || bits_per_element == 4) {
+    if (IsPackedCallbackType(bits_per_element)) {
       // NOTE(dsuo): FFI arguments and return buffers are sized assuming
       // minimum 1-byte element sizes, even if the data itself is packed. We
       // assume that 2-bit and 4-bit types are packed.
       size_t packed_size =
-          xla::CeilOfRatio<size_t>(size_bytes * bits_per_element, 8);
-      auto* new_buffer = new char[packed_size];
+          PackedCallbackBytes(size_bytes, bits_per_element);
+      std::unique_ptr<char[]> buffer(new char[packed_size]);
       xla::PackIntN(
           bits_per_element,
           absl::MakeConstSpan(static_cast<const char*>(data), size_bytes),
-          absl::MakeSpan(new_buffer, packed_size));
-      buffer.reset(new_buffer);
+          absl::MakeSpan(buffer.get(), packed_size));
       data = buffer.get();
+      temp_buffers.push_back(std::move(buffer));
       size_bytes = packed_size;
     }
 
-    auto status = JAX_AS_STATUS(gpuMemcpyAsync(
-        ret->untyped_data(), data, size_bytes, gpuMemcpyHostToDevice, stream));
-    CHECK(status.ok()) << status.message();
+    output_copies.push_back({ret->untyped_data(), data, size_bytes});
+    output_owners.push_back(std::move(array));
   }
-  nb::gil_scoped_release release;
+  // Reacquire the GIL before destroying Python owners on any return path.
   {
-    auto status = JAX_AS_STATUS(gpuStreamSynchronize(stream));
-    CHECK(status.ok()) << status.message();
-  }
-  for (int i = 0; i < temp_buffers.size(); ++i) {
-    delete[] static_cast<char*>(temp_buffers[i]);
+    nb::gil_scoped_release release;
+    if (auto status =
+            RunCallbackCopies(stream, output_copies, gpuMemcpyHostToDevice);
+        !status.ok()) {
+      return xla::ffi::Error::Internal(status.ToString());
+    }
   }
   return xla::ffi::Error::Success();
 }
