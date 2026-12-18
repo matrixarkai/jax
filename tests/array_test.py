@@ -245,6 +245,34 @@ class JaxArrayTest(jtu.JaxTestCase):
         input_shape, jax.sharding.NamedSharding(global_mesh, P('x', 'y')))
     self.assertArraysEqual(jax.device_get(arr), input_data)
 
+  def test_batched_device_get_row_column_and_empty_shards(self):
+    mesh = jtu.create_mesh((2,), ('x',))
+    row_data = np.arange(48, dtype=np.int32).reshape(8, 6)
+    column_data = (np.arange(48, dtype=np.float32) + 0.5).reshape(8, 6)
+    empty_data = np.empty((0, 6), dtype=np.int32)
+    row = jax.device_put(row_data, NamedSharding(mesh, P('x', None)))
+    column = jax.device_put(column_data, NamedSharding(mesh, P(None, 'x')))
+    empty = jax.device_put(empty_data, NamedSharding(mesh, P(None, 'x')))
+
+    actual = jax.device_get({'row': row, 'column': column, 'empty': empty})
+    self.assertArraysEqual(actual['row'], row_data)
+    self.assertArraysEqual(actual['column'], column_data)
+    self.assertArraysEqual(actual['empty'], empty_data)
+    for array in actual.values():
+      self.assertFalse(array.flags.writeable)
+
+  def test_invalid_native_host_copy_batch_leaves_arrays_usable(self):
+    mesh = jtu.create_mesh((2,), ('x',))
+    expected = np.arange(12, dtype=np.int32)
+    array = jax.device_put(expected, NamedSharding(mesh, P('x')))
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError,
+                                'can take PyArray only'):
+      _jax.batched_copy_to_host_async([array, None])
+
+    first, second = jax.device_get((array, array))
+    self.assertArraysEqual(first, expected)
+    self.assertArraysEqual(second, expected)
+
   def test_repr(self):
     global_mesh = jtu.create_mesh((4, 2), ('x', 'y'))
     input_shape = (8, 2)
