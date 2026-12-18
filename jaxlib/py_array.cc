@@ -2623,31 +2623,41 @@ absl::Status PyArray::BatchedCopyToHostAsync(nanobind::sequence py_arrays) {
       }
     };
   };
-  absl::flat_hash_map<GroupKey, std::vector<CopyToHostState>, GroupKey::Hash>
-      groups;
+  // Validate the whole input before reserving any per-array copy futures.
+  // A malformed batch must not leave valid arrays waiting on work that was
+  // never submitted.
+  std::vector<PyArray> arrays;
+  arrays.reserve(py_arrays.size());
   for (nanobind::handle item : py_arrays) {
     if (!PyArray::IsPyArray(item)) {
       return xla::InvalidArgument(
           "PyArray::BatchedCopyToHostAsync can take PyArray only, got %s",
           nb::cast<std::string_view>(nb::repr(item.type())));
     }
-    PyArray py_array = nb::cast<PyArray>(item);
-    xla::ifrt::Client* client = py_array.py_client()->ifrt_client();
-    ABSL_ASSIGN_OR_RETURN(std::optional<CopyToHostState> state,
-                          py_array.GetCopyToHostState(client));
-    if (!state.has_value()) {  // Array has no addressable devices.
-      continue;
-    }
-    if (!state->copy_data.has_value()) {  // Copy already issued.
-      continue;
-    }
-    xla::ifrt::DeviceListRef devices =
-        state->copy_data->ifrt_array->sharding().devices();
-    groups[GroupKey{client, std::move(devices)}].push_back(*std::move(state));
+    arrays.push_back(nb::cast<PyArray>(item));
   }
 
-  // Copy each group of arrays separately.
+  absl::flat_hash_map<GroupKey, std::vector<CopyToHostState>, GroupKey::Hash>
+      groups;
   absl::Status status;
+  for (PyArray& py_array : arrays) {
+    xla::ifrt::Client* client = py_array.py_client()->ifrt_client();
+    auto state = py_array.GetCopyToHostState(client);
+    if (!state.ok()) {
+      status.Update(state.status());
+      continue;
+    }
+    if (!state->has_value() || !state->value().copy_data.has_value()) {
+      continue;
+    }
+    auto& prepared = state->value();
+    xla::ifrt::DeviceListRef devices =
+        prepared.copy_data->ifrt_array->sharding().devices();
+    groups[GroupKey{client, std::move(devices)}].push_back(std::move(prepared));
+  }
+
+  // Even when planning one array failed, submit the successful plans before
+  // returning the error, so every installed future can reach completion.
   for (auto& [key, grouped_arrays] : groups) {
     status.Update(
         BatchedCopyToHostAsyncHelper(key.client, std::move(grouped_arrays)));
