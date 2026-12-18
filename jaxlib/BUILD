@@ -1079,6 +1079,7 @@ cc_library(
 cc_test(
     name = "host_shard_copy_test",
     srcs = ["host_shard_copy_test.cc"],
+    linkstatic = True,
     deps = [
         ":host_shard_copy",
         "@com_google_absl//absl/status",
