@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "jaxlib/host_shard_copy.h"
 #include "jaxlib/py_array.h"
 
 #include <Python.h>
@@ -2071,61 +2072,19 @@ std::vector<int64_t> GetGlobalByteStridesForStringType(
   return global_byte_strides;
 }
 
-// Computes the per-shard XLA shape matching the host layout.
-absl::StatusOr<xla::Shape> GetXlaShardShape(const xla::ifrt::Sharding& sharding,
-                                            const xla::ifrt::Shape& shape,
-                                            const xla::Shape& host_shape) {
-  ABSL_ASSIGN_OR_RETURN(xla::ifrt::Shape ifrt_shard_shape,
-                        sharding.GetShardShape(shape));
-  const auto& shard_dims = ifrt_shard_shape.dims();
+// Derive compact strides from this logical domain's shape, which can differ
+// from the nominal shard size for an edge shard.
+absl::StatusOr<xla::Shape> GetXlaShardShape(
+    const ifrt::Shape& shape, const xla::Shape& host_shape) {
   if (host_shape.has_layout()) {
     return xla::ShapeUtil::MakeShapeWithDenseLayout(
-        host_shape.element_type(), shard_dims,
+        host_shape.element_type(), shape.dims(),
         host_shape.layout().minor_to_major());
   }
   return xla::ShapeUtil::MakeShapeWithDescendingLayout(
-      host_shape.element_type(), shard_dims);
+      host_shape.element_type(), shape.dims());
 }
 
-// Computes the per-shard byte strides for the given sharding, shape, and host
-// shape.
-absl::StatusOr<std::optional<std::vector<int64_t>>> GetShardByteStrides(
-    ifrt::DType dtype, const xla::ifrt::Sharding& sharding,
-    const xla::ifrt::Shape& shape, const xla::Shape& host_shape) {
-  if (dtype.kind() == ifrt::DType::kString) {
-    return std::nullopt;
-  }
-  ABSL_ASSIGN_OR_RETURN(xla::Shape xla_shard_shape,
-                        GetXlaShardShape(sharding, shape, host_shape));
-  return ByteStridesOrDefaultForShapeInt64(xla_shard_shape);
-}
-
-// Returns whether shard dimensions and strides form contiguous regions given
-// the global byte strides.
-absl::StatusOr<bool> IsContiguous(
-    ifrt::DType dtype, const xla::ifrt::Sharding& sharding,
-    const xla::ifrt::Shape& shape, const xla::Shape& host_shape,
-    absl::Span<const int64_t> global_byte_strides) {
-  ABSL_ASSIGN_OR_RETURN(xla::ifrt::Shape ifrt_shard_shape,
-                        sharding.GetShardShape(shape));
-  const auto& shard_dims = ifrt_shard_shape.dims();
-  std::vector<int64_t> compact_strides;
-  if (dtype.kind() == ifrt::DType::kString) {
-    compact_strides = GetGlobalByteStridesForStringType(ifrt_shard_shape);
-  } else {
-    ABSL_ASSIGN_OR_RETURN(xla::Shape xla_shard_shape,
-                          GetXlaShardShape(sharding, shape, host_shape));
-    compact_strides = ByteStridesForShape(xla_shard_shape);
-  }
-  CHECK_EQ(shard_dims.size(), compact_strides.size());
-  CHECK_EQ(shard_dims.size(), global_byte_strides.size());
-  for (size_t d = 0; d < shard_dims.size(); ++d) {
-    if (shard_dims[d] > 1 && global_byte_strides[d] != compact_strides[d]) {
-      return false;
-    }
-  }
-  return true;
-}
 
 }  // namespace
 
@@ -2168,6 +2127,9 @@ struct PyArray::CopyToHostState {
   struct DataSlice {
     // The logical sub-region (shape and offset) in the global array.
     xla::ifrt::IndexDomain index_domain;
+    std::optional<std::vector<int64_t>> byte_strides;
+    bool copy_directly;
+    int64_t host_offset;
     // In case the slice is non-contiguous in the destination buffer, temporary
     // buffers to copy the shard data into; nullptr otherwise.
     std::unique_ptr<char[]> temp_buffer;
@@ -2183,17 +2145,12 @@ struct PyArray::CopyToHostState {
     int64_t elem_size;
     // Byte strides of the destination NumPy array.
     std::vector<int64_t> byte_strides;
-    // Byte strides of an individual shard, if strided.
-    std::optional<std::vector<int64_t>> shard_byte_strides;
-    // Whether shards occupy contiguous regions in destination NumPy array.
-    bool is_contiguous;
-    // Pointer to the start of the destination host buffer (if is_contiguous).
     char* dst_ptr;
     // Data slices belonging to this array.
     std::vector<DataSlice> data_slices;
     // Promise to be set when the copy is complete.
     tsl::Promise<std::shared_ptr<PyHostValue>> result_promise;
-    // Buffer for contiguous numeric arrays.
+    // Final buffer when at least one numeric shard copies directly.
     std::unique_ptr<char[]> contiguous_buffer;
     // Optional field, only used for arrays of type kString.
     std::unique_ptr<std::vector<absl::Cord>> string_array_contents;
@@ -2413,48 +2370,55 @@ PyArray::GetCopyToHostState(xla::ifrt::Client* client) {
     } else {
       global_byte_strides = ByteStridesForShape(host_shape);
     }
-    ABSL_ASSIGN_OR_RETURN(
-        std::optional<std::vector<int64_t>> shard_byte_strides,
-        GetShardByteStrides(ifrt_array->dtype(), ifrt_array->sharding(),
-                            ifrt_array->shape(), host_shape));
+    const bool is_string = ifrt_array->dtype().kind() == ifrt::DType::kString;
+    std::vector<CopyToHostState::DataSlice> data_slices;
+    data_slices.reserve(unique_index_domains->size());
+    bool has_direct_copy = false;
+    for (auto& unique_index_domain : *unique_index_domains) {
+      auto& domain = unique_index_domain.index_domain;
+      const auto dims = domain.shape().dims();
+      const bool empty = domain.shape().num_elements() == 0;
+      ABSL_ASSIGN_OR_RETURN(
+          const int64_t offset,
+          HostShardByteOffset(ifrt_array->shape().dims(),
+                              domain.origin().elements(), dims,
+                              global_byte_strides));
 
-    // Determine if shards occupy contiguous regions in destination NumPy
-    // buffer. A shard is non-contiguous if its rows/elements have gaps in
-    // the global buffer (e.g. when partitioning along columns or multiple
-    // mesh axes).
-    //
-    // Contiguous shards' data can be copied directly into the destination
-    // host buffer. Non-contiguous shards must be copied into a temporary
-    // dense buffer first, and then re-mapped to the destination NumPy
-    // buffer.
-    ABSL_ASSIGN_OR_RETURN(
-        bool is_contiguous,
-        IsContiguous(ifrt_array->dtype(), ifrt_array->sharding(),
-                     ifrt_array->shape(), host_shape, global_byte_strides));
+      std::vector<int64_t> compact_strides;
+      std::optional<std::vector<int64_t>> shard_byte_strides;
+      if (is_string) {
+        compact_strides = GetGlobalByteStridesForStringType(domain.shape());
+      } else {
+        ABSL_ASSIGN_OR_RETURN(auto shard_shape,
+                              GetXlaShardShape(domain.shape(), host_shape));
+        compact_strides = ByteStridesForShape(shard_shape);
+        shard_byte_strides = ByteStridesOrDefaultForShapeInt64(shard_shape);
+      }
+      const bool direct =
+          empty || FitsCompactHostRegion(dims, compact_strides, global_byte_strides);
+      has_direct_copy |= direct;
+      data_slices.push_back(CopyToHostState::DataSlice{
+          .index_domain = std::move(domain),
+          .byte_strides = std::move(shard_byte_strides),
+          .copy_directly = direct,
+          .host_offset = offset,
+      });
+    }
 
-    // Allocate destination host buffer (if string or contiguous).
+    // Staged-only numeric arrays allocate their NumPy destination lazily as
+    // before. Mixed layouts share one final buffer for direct and staged data.
     char* dst_ptr = nullptr;
     std::unique_ptr<char[]> contiguous_buffer;
     std::unique_ptr<std::vector<absl::Cord>> string_array_contents;
-    if (ifrt_array->dtype().kind() == ifrt::DType::kString) {
+    if (is_string) {
       string_array_contents = std::make_unique<std::vector<absl::Cord>>(
-          ifrt_array->shape().num_elements());
+          std::max<int64_t>(1, ifrt_array->shape().num_elements()));
       dst_ptr = reinterpret_cast<char*>(string_array_contents->data());
-    } else if (is_contiguous) {
+    } else if (has_direct_copy) {
       int64_t total_bytes = ifrt_array->shape().num_elements() * elem_size;
       contiguous_buffer = absl::make_unique_for_overwrite<char[]>(
           std::max<int64_t>(1, total_bytes));
       dst_ptr = contiguous_buffer.get();
-    }
-
-    // Partition the array data into logical data slices.
-    std::vector<CopyToHostState::DataSlice> data_slices;
-    data_slices.reserve(unique_index_domains->size());
-    for (xla::ifrt::Sharding::IndexDomainAndShardIndices& unique_index_domain :
-         *unique_index_domains) {
-      data_slices.push_back(CopyToHostState::DataSlice{
-          .index_domain = std::move(unique_index_domain.index_domain),
-      });
     }
 
     return CopyToHostState{
@@ -2465,8 +2429,6 @@ PyArray::GetCopyToHostState(xla::ifrt::Client* client) {
                 .host_shape = std::move(host_shape),
                 .elem_size = elem_size,
                 .byte_strides = std::move(global_byte_strides),
-                .shard_byte_strides = std::move(shard_byte_strides),
-                .is_contiguous = is_contiguous,
                 .dst_ptr = dst_ptr,
                 .data_slices = std::move(data_slices),
                 .result_promise = std::move(result_promise),
@@ -2501,15 +2463,8 @@ absl::Status PyArray::BatchedCopyToHostAsyncHelper(
     buffers.reserve(copy_data.data_slices.size());
     for (PyArray::CopyToHostState::DataSlice& slice : copy_data.data_slices) {
       void* data_ptr = nullptr;
-      if (copy_data.is_contiguous) {
-        // Shard data is contiguous in destination NumPy buffer: copy directly
-        // into the destination buffer.
-        int64_t offset = 0;
-        for (int d = 0; d < copy_data.host_shape.dimensions().size(); ++d) {
-          offset += slice.index_domain.origin().elements()[d] *
-                    copy_data.byte_strides[d];
-        }
-        data_ptr = copy_data.dst_ptr + offset;
+      if (slice.copy_directly) {
+        data_ptr = copy_data.dst_ptr + slice.host_offset;
       } else {
         // Shard data is non-contiguous in destination NumPy buffer: copy
         // into a temporary buffer.
@@ -2528,7 +2483,7 @@ absl::Status PyArray::BatchedCopyToHostAsyncHelper(
           /*data=*/data_ptr,
           /*dtype=*/ifrt_array->dtype(),
           /*shape=*/slice.index_domain.shape(),
-          /*byte_strides=*/copy_data.shard_byte_strides});
+          /*byte_strides=*/slice.byte_strides});
     }
     specs.push_back(xla::ifrt::Client::CopyArraysToHostBufferShardsSpec{
         .array = ifrt_array,
@@ -2565,17 +2520,16 @@ absl::Status PyArray::BatchedCopyToHostAsyncHelper(
           array_state.copy_data->result_promise.Set(std::move(status));
           return;
         }
-        if (!array_state.copy_data->is_contiguous) {
-          // Shard data is copied into temporary Cords. Unpack the temporary
-          // buffers into the global row-major `string_array_contents`.
-          for (auto& slice : array_state.copy_data->data_slices) {
-            CHECK(slice.temp_string_buffer != nullptr);
-            SetStringSlice(slice.index_domain,
-                           array_state.copy_data->byte_strides,
+        for (auto& slice : array_state.copy_data->data_slices) {
+          if (slice.temp_string_buffer) {
+            SetStringSlice(slice.index_domain, array_state.copy_data->byte_strides,
                            *slice.temp_string_buffer,
                            *array_state.copy_data->string_array_contents);
           }
         }
+        // The empty transfer uses a one-element backing allocation.
+        array_state.copy_data->string_array_contents->resize(
+            array_state.copy_data->ifrt_array->shape().num_elements());
         for (absl::Cord& cord : *array_state.copy_data->string_array_contents) {
           cord.Flatten();
         }
@@ -2598,47 +2552,7 @@ absl::Status PyArray::BatchedCopyToHostAsyncHelper(
               }
             }));
       });
-    } else if (array_state.copy_data->is_contiguous) {
-      // All shard data is copied directly into `contiguous_buffer`.
-      future.OnReady([array_state =
-                          std::move(array_state)](absl::Status status) mutable {
-        if (!status.ok()) {
-          array_state.copy_data->result_promise.Set(std::move(status));
-          return;
-        }
-        array_state.copy_data->result_promise.Set(std::make_shared<PyHostValue>(
-            [host_shape = std::move(array_state.copy_data->host_shape),
-             contiguous_buffer =
-                 std::move(array_state.copy_data->contiguous_buffer)]() mutable
-                -> absl::StatusOr<xla::nb_numpy_ndarray> {
-              try {
-                std::optional<std::vector<int64_t>> strides =
-                    ByteStridesOrDefaultForShapeInt64(host_shape);
-                ABSL_ASSIGN_OR_RETURN(
-                    xla::nb_dtype dtype,
-                    PrimitiveTypeToNbDtype(host_shape.element_type()));
-                char* data = contiguous_buffer.get();
-                nb::capsule capsule(data, [](void* ptr) noexcept {
-                  delete[] static_cast<char*>(ptr);
-                });
-                // Release ownership only after `nb::capsule` succeeds so
-                // `contiguous_buffer` is not leaked if capsule allocation
-                // throws.
-                contiguous_buffer.release();
-                xla::nb_numpy_ndarray result(dtype, host_shape.dimensions(),
-                                             strides, data, capsule);
-                result.attr("flags").attr("writeable") = nanobind::bool_(false);
-                return result;
-              } catch (const std::exception& e) {
-                return absl::InternalError(
-                    absl::StrCat("Unable to create NumPy Array: ", e.what()));
-              }
-            }));
-      });
     } else {
-      // Shard data is copied into temporary dense buffers. Once the copy
-      // completes, unpack the temporary buffers into the destination NumPy
-      // array.
       future.OnReady([array_state =
                           std::move(array_state)](absl::Status status) mutable {
         if (!status.ok()) {
@@ -2647,33 +2561,43 @@ absl::Status PyArray::BatchedCopyToHostAsyncHelper(
         }
         array_state.copy_data->result_promise.Set(std::make_shared<PyHostValue>(
             [host_shape = std::move(array_state.copy_data->host_shape),
-             shard_byte_strides =
-                 std::move(array_state.copy_data->shard_byte_strides),
-             data_slices = std::move(array_state.copy_data->data_slices)]()
+             buffer = std::move(array_state.copy_data->contiguous_buffer),
+             data_slices = std::move(array_state.copy_data->data_slices)]() mutable
                 -> absl::StatusOr<xla::nb_numpy_ndarray> {
               try {
-                std::optional<std::vector<int64_t>> strides =
-                    ByteStridesOrDefaultForShapeInt64(host_shape);
+                auto strides = ByteStridesOrDefaultForShapeInt64(host_shape);
                 ABSL_ASSIGN_OR_RETURN(
                     xla::nb_dtype dtype,
                     PrimitiveTypeToNbDtype(host_shape.element_type()));
-                xla::nb_numpy_ndarray result(dtype, host_shape.dimensions(),
-                                             strides);
-                for (const CopyToHostState::DataSlice& slice : data_slices) {
-                  CHECK(slice.temp_buffer != nullptr);
-                  std::optional<absl::Span<const int64_t>> slice_byte_strides;
-                  if (shard_byte_strides.has_value()) {
-                    slice_byte_strides =
-                        absl::MakeConstSpan(*shard_byte_strides);
+                auto make_result = [&] {
+                  if (!buffer) {
+                    return xla::nb_numpy_ndarray(
+                        dtype, host_shape.dimensions(), strides);
                   }
-                  SetSlice(result, dtype, slice.index_domain,
-                           slice_byte_strides, slice.temp_buffer.get());
+                  char* data = buffer.get();
+                  nb::capsule capsule(data, [](void* ptr) noexcept {
+                    delete[] static_cast<char*>(ptr);
+                  });
+                  buffer.release();
+                  return xla::nb_numpy_ndarray(
+                      dtype, host_shape.dimensions(), strides, data, capsule);
+                };
+                auto result = make_result();
+                for (const auto& slice : data_slices) {
+                  if (slice.temp_buffer) {
+                    std::optional<absl::Span<const int64_t>> slice_strides;
+                    if (slice.byte_strides) {
+                      slice_strides = absl::MakeConstSpan(*slice.byte_strides);
+                    }
+                    SetSlice(result, dtype, slice.index_domain, slice_strides,
+                             slice.temp_buffer.get());
+                  }
                 }
                 result.attr("flags").attr("writeable") = nanobind::bool_(false);
                 return result;
               } catch (const std::exception& e) {
-                return absl::InternalError(absl::StrCat(
-                    "Unable to assign to a slice of NumPy Array: ", e.what()));
+                return absl::InternalError(
+                    absl::StrCat("Unable to materialize NumPy array: ", e.what()));
               }
             }));
       });

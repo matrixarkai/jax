@@ -1066,6 +1066,27 @@ cc_library(
 )
 
 cc_library(
+    name = "host_shard_copy",
+    srcs = ["host_shard_copy.cc"],
+    hdrs = ["host_shard_copy.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "host_shard_copy_test",
+    srcs = ["host_shard_copy_test.cc"],
+    deps = [
+        ":host_shard_copy",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "py_client",
     srcs = [
         "partition_spec.cc",
@@ -1103,6 +1124,7 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = jax_visibility("jaxlib/py_client"),
     deps = [
+        ":host_shard_copy",
         ":cached_py_object",
         ":call_location",
         ":config",
