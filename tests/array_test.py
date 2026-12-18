@@ -262,9 +262,11 @@ class JaxArrayTest(jtu.JaxTestCase):
       self.assertFalse(array.flags.writeable)
 
   def test_invalid_native_host_copy_batch_leaves_arrays_usable(self):
+    mesh = jtu.create_mesh((2,), ('x',))
     expected = np.arange(12, dtype=np.int32)
-    array = jax.device_put(expected)
-    with self.assertRaisesRegex(Exception, 'can take PyArray only'):
+    array = jax.device_put(expected, NamedSharding(mesh, P('x')))
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError,
+                                'can take PyArray only'):
       _jax.batched_copy_to_host_async([array, None])
 
     first, second = jax.device_get((array, array))
