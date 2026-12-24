@@ -58,6 +58,57 @@ absl::StatusOr<int64_t> HostShardByteOffset(
   return offset;
 }
 
+absl::StatusOr<int64_t> HostArrayByteSize(absl::Span<const int64_t> dims,
+                                        int64_t element_size) {
+  if (element_size <= 0) {
+    return absl::InvalidArgumentError("Host copy element size must be positive");
+  }
+  bool empty = false;
+  for (int64_t dim : dims) {
+    if (dim < 0) {
+      return absl::InvalidArgumentError("Host copy dimensions must be nonnegative");
+    }
+    empty |= dim == 0;
+  }
+  if (empty) return 0;
+  int64_t bytes = element_size;
+  for (int64_t dim : dims) {
+    if (dim > std::numeric_limits<int64_t>::max() / bytes) {
+      return absl::InvalidArgumentError("Host copy allocation size overflows");
+    }
+    bytes *= dim;
+  }
+  return bytes;
+}
+
+absl::StatusOr<HostShardSpan> PlanHostShardSpan(
+    absl::Span<const int64_t> global_dims, absl::Span<const int64_t> origin,
+    absl::Span<const int64_t> shard_dims,
+    absl::Span<const int64_t> global_strides, int64_t element_size,
+    int64_t buffer_bytes) {
+  const auto offset = HostShardByteOffset(global_dims, origin, shard_dims, global_strides);
+  if (!offset.ok()) return offset.status();
+  if (element_size <= 0 || buffer_bytes < 0) {
+    return absl::InvalidArgumentError("Invalid host copy allocation geometry");
+  }
+  for (int64_t dim : shard_dims) {
+    if (dim == 0) return HostShardSpan{0, 0};
+  }
+  if (*offset > buffer_bytes || element_size > buffer_bytes - *offset) {
+    return absl::InvalidArgumentError("Host copy shard exceeds its allocation");
+  }
+  int64_t end = *offset + element_size;
+  for (size_t d = 0; d < shard_dims.size(); ++d) {
+    const int64_t stride = global_strides[d];
+    const int64_t steps = shard_dims[d] - 1;
+    if (stride != 0 && steps > (buffer_bytes - end) / stride) {
+      return absl::InvalidArgumentError("Host copy shard exceeds its allocation");
+    }
+    end += steps * stride;
+  }
+  return HostShardSpan{*offset, end};
+}
+
 bool FitsCompactHostRegion(absl::Span<const int64_t> dims,
                            absl::Span<const int64_t> compact_strides,
                            absl::Span<const int64_t> global_strides) {

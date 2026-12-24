@@ -30,6 +30,23 @@ absl::StatusOr<int64_t> HostShardByteOffset(
     absl::Span<const int64_t> shard_dims,
     absl::Span<const int64_t> global_strides);
 
+// Checked size of a dense host allocation, including scalar and empty arrays.
+absl::StatusOr<int64_t> HostArrayByteSize(absl::Span<const int64_t> dims,
+                                        int64_t element_size);
+
+struct HostShardSpan {
+  int64_t offset;
+  int64_t end;
+};
+
+// Validate the exclusive end of the region addressed by the global strides.
+// The span includes gaps when the shard must be staged before assembly.
+absl::StatusOr<HostShardSpan> PlanHostShardSpan(
+    absl::Span<const int64_t> global_dims, absl::Span<const int64_t> origin,
+    absl::Span<const int64_t> shard_dims,
+    absl::Span<const int64_t> global_strides, int64_t element_size,
+    int64_t buffer_bytes);
+
 // A shard can transfer directly only if its compact layout agrees with the
 // global stride on every axis that has more than one element.
 bool FitsCompactHostRegion(absl::Span<const int64_t> dims,

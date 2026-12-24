@@ -67,5 +67,25 @@ TEST(HostShardCopyTest, AcceptsEmptyBoundaryButRejectsInvalidOffsets) {
             absl::StatusCode::kInvalidArgument);
 }
 
+TEST(HostShardCopyTest, ComputesCheckedAllocationSizes) {
+  const auto scalar = HostArrayByteSize({}, 4);
+  ASSERT_TRUE(scalar.ok()) << scalar.status();
+  EXPECT_EQ(*scalar, 4);
+  const auto empty = HostArrayByteSize({INT64_MAX, 0, INT64_MAX}, 4);
+  ASSERT_TRUE(empty.ok()) << empty.status();
+  EXPECT_EQ(*empty, 0);
+  EXPECT_FALSE(HostArrayByteSize({INT64_MAX, 2}, 4).ok());
+  EXPECT_FALSE(HostArrayByteSize({0, -1}, 4).ok());
+}
+
+TEST(HostShardCopyTest, ValidatesTheLastByteOfStridedShards) {
+  const auto span = PlanHostShardSpan({8, 6}, {2, 4}, {6, 2}, {24, 4}, 4, 192);
+  ASSERT_TRUE(span.ok()) << span.status();
+  EXPECT_EQ(span->offset, 64);
+  EXPECT_EQ(span->end, 192);
+  EXPECT_FALSE(PlanHostShardSpan({8, 6}, {2, 4}, {6, 2}, {24, 4}, 4, 191).ok());
+  EXPECT_FALSE(PlanHostShardSpan({3}, {0}, {3}, {INT64_MAX}, 1, INT64_MAX).ok());
+}
+
 }  // namespace
 }  // namespace jax
