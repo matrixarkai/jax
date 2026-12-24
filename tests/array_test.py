@@ -245,6 +245,18 @@ class JaxArrayTest(jtu.JaxTestCase):
         input_shape, jax.sharding.NamedSharding(global_mesh, P('x', 'y')))
     self.assertArraysEqual(jax.device_get(arr), input_data)
 
+  def test_batched_device_get_single_device_buffer_spans(self):
+    device = jax.local_devices()[0]
+    expected = (
+        np.arange(33, dtype=np.int32).reshape(3, 11),
+        np.asarray(7, dtype=np.int16),
+        np.empty((2, 0, 3), dtype=np.float32),
+    )
+    arrays = jax.device_put(expected, device)
+    actual = jax.device_get(arrays)
+    for result, reference in zip(actual, expected):
+      self.assertArraysEqual(result, reference)
+
   def test_batched_device_get_row_column_and_empty_shards(self):
     mesh = jtu.create_mesh((2,), ('x',))
     row_data = np.arange(48, dtype=np.int32).reshape(8, 6)
