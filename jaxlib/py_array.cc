@@ -2363,6 +2363,9 @@ PyArray::GetCopyToHostState(xla::ifrt::Client* client) {
     // Compute the strides for the host shape.
     ABSL_ASSIGN_OR_RETURN(int64_t elem_size,
                           GetElementSize(ifrt_array->dtype()));
+    ABSL_ASSIGN_OR_RETURN(
+        const int64_t total_bytes,
+        HostArrayByteSize(ifrt_array->shape().dims(), elem_size));
     std::vector<int64_t> global_byte_strides;
     if (ifrt_array->dtype().kind() == ifrt::DType::kString) {
       global_byte_strides =
@@ -2379,10 +2382,9 @@ PyArray::GetCopyToHostState(xla::ifrt::Client* client) {
       const auto dims = domain.shape().dims();
       const bool empty = domain.shape().num_elements() == 0;
       ABSL_ASSIGN_OR_RETURN(
-          const int64_t offset,
-          HostShardByteOffset(ifrt_array->shape().dims(),
-                              domain.origin().elements(), dims,
-                              global_byte_strides));
+          const HostShardSpan span,
+          PlanHostShardSpan(ifrt_array->shape().dims(), domain.origin().elements(),
+                            dims, global_byte_strides, elem_size, total_bytes));
 
       std::vector<int64_t> compact_strides;
       std::optional<std::vector<int64_t>> shard_byte_strides;
@@ -2401,7 +2403,7 @@ PyArray::GetCopyToHostState(xla::ifrt::Client* client) {
           .index_domain = std::move(domain),
           .byte_strides = std::move(shard_byte_strides),
           .copy_directly = direct,
-          .host_offset = offset,
+          .host_offset = span.offset,
       });
     }
 
@@ -2412,10 +2414,9 @@ PyArray::GetCopyToHostState(xla::ifrt::Client* client) {
     std::unique_ptr<std::vector<absl::Cord>> string_array_contents;
     if (is_string) {
       string_array_contents = std::make_unique<std::vector<absl::Cord>>(
-          std::max<int64_t>(1, ifrt_array->shape().num_elements()));
+          std::max<int64_t>(1, total_bytes / elem_size));
       dst_ptr = reinterpret_cast<char*>(string_array_contents->data());
     } else if (has_direct_copy) {
-      int64_t total_bytes = ifrt_array->shape().num_elements() * elem_size;
       contiguous_buffer = absl::make_unique_for_overwrite<char[]>(
           std::max<int64_t>(1, total_bytes));
       dst_ptr = contiguous_buffer.get();
